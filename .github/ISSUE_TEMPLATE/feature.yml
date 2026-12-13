@@ -1,0 +1,31 @@
+name: Feature
+description: Describe a change in plain English. An agent builds it once the operator labels it `ready`.
+labels: ["proposed"]
+body:
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: The problem or gap, and why it matters to the force.
+    validations:
+      required: true
+  - type: textarea
+    id: done-when
+    attributes:
+      label: Done when
+      description: Observable, testable outcomes, numbered - what a test, a simulation or a live run shows.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: in-the-field
+    attributes:
+      label: In the field
+      description: What to watch in the running garrison once it is deployed, and when to revert. Or "none" and why.
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Constraints, doctrine (the manual this emulates), a design sketch. Optional.
