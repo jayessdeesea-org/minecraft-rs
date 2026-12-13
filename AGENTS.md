@@ -58,7 +58,9 @@ changes the table in the same pull request, or doesn't happen.
 2. **The operator labels it.** `needs-design` asks for a design first, posted as a comment on the issue;
    `ready` means build it.
 3. **An agent builds it** on a branch of its own and opens a pull request that says `Closes #<issue>`,
-   with the tests or simulations that prove each Done-when line.
+   with the tests or simulations that prove each Done-when line. It runs as `.github/workflows/agent.yml`
+   on the operator's self-hosted runner (`ops/runner/install.sh`), the only workflow allowed there; a
+   label added by anyone but the operator starts nothing.
 4. **CI** (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on GitHub's runners.
 5. **The merge queue** tests the pull request on top of everything ahead of it and merges it. Nothing
    pushes `main` directly; the repository's ruleset enforces it.
