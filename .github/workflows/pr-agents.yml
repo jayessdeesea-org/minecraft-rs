@@ -1,0 +1,364 @@
+# The agents that check a pull request, each on a fresh GitHub-hosted VM, each a required check:
+#   review     - a separate agent, shown only the issue, the body and the diff, looks for the input that
+#                breaks a claim.
+#   adversary  - writes tests hunting for inputs that break a Done-when line or a rule.
+# (`done-when`, the third required check, is done-when.yml: it reruns when the body is edited.)
+# When one fails on the Claude app's pull request, the build agent fixes the findings on the same
+# branch - two rounds at most, then the issue goes back to design.
+#
+# Who can steer them: only pull requests from this repository's own branches, by the operator or the
+# Claude app, are worked; any other fails review and adversary, so it can't be merged unread. Each
+# agent reads the pull request only through .agent-context/, which drops other people's comments.
+#
+# What they can touch: review and adversary hold the job's read-only token, not the Claude app's, so
+# nothing they run - the pull request's own tests included - can push. Their verdicts are posted by
+# the report job, which runs no agent and no pull request code. Their instructions and the scripts
+# that judge them come from the base branch. GitHub runs this file as the pull request has it, so a
+# pull request that changes `.github/` is the operator's to read line by line before merging.
+#
+# In the merge queue, review and adversary have already run on the pull request and pass at once.
+name: pr-agents
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+
+permissions:
+  contents: read
+
+# A push while a run is going waits for it rather than cancelling it, so a fix round always finishes
+# reporting before its own push is checked.
+concurrency:
+  group: pr-agents-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  OPERATOR: jayessdeesea
+  MODEL_DEEP: claude-opus-5-5
+  MODEL_FAST: claude-sonnet-5-5
+  PR: ${{ github.event.pull_request.number }}
+  TRUSTED: >-
+    ${{ github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && (github.event.pull_request.user.login == 'jayessdeesea'
+            || github.event.pull_request.user.login == 'claude[bot]') }}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - name: In the merge queue, the pull request's review stands
+        if: github.event_name == 'merge_group'
+        run: echo "Reviewed on the pull request."
+
+      - name: Refuse a pull request from outside
+        if: github.event_name == 'pull_request' && env.TRUSTED != 'true'
+        run: |
+          echo "Only the operator's and the Claude app's pull requests from this repository are reviewed here."
+          exit 1
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Take the agent's instructions and scripts from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .agent-base
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .agent-base/.github/scripts/context.py pr "$PR"
+
+      - name: Review
+        id: agent
+        if: github.event_name == 'pull_request'
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: "claude[bot]"
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR: ${{ github.event.pull_request.number }}
+            Review this pull request.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --append-system-prompt-file .agent-base/.github/agents/review.md
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings"],"properties":{"verdict":{"enum":["pass","fail"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["claim","location","input","expected","actual"],"properties":{"claim":{"type":"string"},"location":{"type":"string"},"input":{"type":"string"},"expected":{"type":"string"},"actual":{"type":"string"}}}}}}'
+
+      # Straight after the agent: once this fails, no later step - which could run something the
+      # pull request's code left behind - can turn the check green.
+      - name: The verdict decides the check
+        if: github.event_name == 'pull_request'
+        env:
+          VERDICT: ${{ fromJSON(steps.agent.outputs.structured_output || '{}').verdict }}
+        run: |
+          echo "Review verdict: ${VERDICT:-none}"
+          [ "$VERDICT" = "pass" ]
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .agent-base/.github/scripts/run_cost.py
+
+  adversary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - name: In the merge queue, the pull request's adversary run stands
+        if: github.event_name == 'merge_group'
+        run: echo "Attacked on the pull request."
+
+      - name: Refuse a pull request from outside
+        if: github.event_name == 'pull_request' && env.TRUSTED != 'true'
+        run: |
+          echo "Only the operator's and the Claude app's pull requests from this repository are attacked here."
+          exit 1
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Take the agent's instructions and scripts from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .agent-base
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .agent-base/.github/scripts/context.py pr "$PR"
+
+      # The pull request's code runs here (cargo test). The job's token is read-only and the agent
+      # isn't given the Claude app's, so nothing that runs can push.
+      - name: Attack it
+        id: agent
+        if: github.event_name == 'pull_request'
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          allowed_bots: "claude[bot]"
+          include_comments_by_actor: jayessdeesea
+          restrict_untrusted_prs: "false"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR: ${{ github.event.pull_request.number }}
+            Try to break this pull request.
+          claude_args: >-
+            --model ${{ env.MODEL_FAST }}
+            --max-turns 200
+            --append-system-prompt-file .agent-base/.github/agents/adversary.md
+            --permission-mode acceptEdits
+            --allowedTools "Read,Edit,Glob,Grep,Bash(cargo test:*),Bash(cargo build:*),Bash(cargo check:*),Bash(git diff:*),Bash(git log:*)"
+            --disallowedTools "Edit(./.github/**),Edit(./.agent-base/**),Bash(git add:*),Bash(git commit:*),Bash(git push:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings"],"properties":{"verdict":{"enum":["pass","fail"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["rule","test_file","test_code","observed"],"properties":{"rule":{"type":"string"},"test_file":{"type":"string"},"test_code":{"type":"string"},"observed":{"type":"string"}}}},"kept":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["test_file","test_code"],"properties":{"test_file":{"type":"string"},"test_code":{"type":"string"}}}},"questions":{"type":"array","items":{"type":"string"}}}}'
+
+      # Straight after the agent: once this fails, no later step - which could run something the
+      # pull request's code left behind - can turn the check green.
+      - name: The verdict decides the check
+        if: github.event_name == 'pull_request'
+        env:
+          VERDICT: ${{ fromJSON(steps.agent.outputs.structured_output || '{}').verdict }}
+        run: |
+          echo "Adversary verdict: ${VERDICT:-none}"
+          [ "$VERDICT" = "pass" ]
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .agent-base/.github/scripts/run_cost.py
+
+  report:
+    needs: [review, adversary]
+    if: >-
+      always()
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.pull_request.user.login == 'jayessdeesea'
+          || github.event.pull_request.user.login == 'claude[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Post the review
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.review.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py review || true
+      - name: Post the adversary's findings
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.adversary.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py adversary || true
+
+  fix:
+    needs: [review, adversary]
+    if: >-
+      always()
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login == 'claude[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      # No stored credentials: the action's own Claude app token pushes, so the fix starts the checks.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Take the instructions and scripts from the base branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .agent-base
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Check the Done-when proofs
+        id: done_when
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if python3 .agent-base/.github/scripts/done_when.py > done-when.txt 2>&1; then r=pass; else r=fail; fi
+          cat done-when.txt
+          echo "result=$r" >> "$GITHUB_OUTPUT"
+          { echo "report<<END_OF_REPORT"; cat done-when.txt; echo "END_OF_REPORT"; } >> "$GITHUB_OUTPUT"
+          rm done-when.txt
+
+      - name: Decide whether there is anything to fix, and which round this is
+        id: round
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ needs.review.result }}
+          ADVERSARY: ${{ needs.adversary.result }}
+          DONE_WHEN: ${{ steps.done_when.outputs.result }}
+        run: |
+          if [ "$REVIEW" != failure ] && [ "$ADVERSARY" != failure ] && [ "$DONE_WHEN" != fail ]; then
+            echo "n=0" >> "$GITHUB_OUTPUT"; echo "Nothing to fix."; exit 0
+          fi
+          labels=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
+          case ",$labels," in
+            *,fix-round-2,*) n=3 ;;
+            *,fix-round-1,*) n=2 ;;
+            *) n=1 ;;
+          esac
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          if [ "$n" -le 2 ]; then gh pr edit "$PR" -R "$GITHUB_REPOSITORY" --add-label "fix-round-$n"; fi
+
+      - name: Two rounds didn't settle it - back to design
+        if: steps.round.outputs.n == '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr edit "$PR" -R "$GITHUB_REPOSITORY" --add-label back-to-design
+          gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "Two fix rounds didn't clear the checks, so this goes back to design rather than a third round. The operator decides: answer on the issue and label it \`needs-design\`, or close this pull request."
+          issue=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json body --jq .body | grep -o -i -E '(closes|fixes|resolves|part of) #[0-9]+' | head -1 | grep -o '[0-9]*$' || true)
+          if [ -n "$issue" ]; then gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --add-label needs-decision; fi
+
+      - name: Gather what the agent may read
+        if: steps.round.outputs.n == '1' || steps.round.outputs.n == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .agent-base/.github/scripts/context.py pr "$PR"
+
+      - name: Fix the findings
+        id: agent
+        if: steps.round.outputs.n == '1' || steps.round.outputs.n == '2'
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          allowed_bots: "claude[bot]"
+          include_comments_by_actor: jayessdeesea
+          restrict_untrusted_prs: "false"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR: ${{ github.event.pull_request.number }}
+            BRANCH: ${{ github.event.pull_request.head.ref }}
+            Fix round ${{ steps.round.outputs.n }} of 2. Fix these findings on this branch.
+
+            Review (${{ needs.review.result }}):
+            ${{ needs.review.outputs.result }}
+
+            Adversary (${{ needs.adversary.result }}):
+            ${{ needs.adversary.outputs.result }}
+
+            Done-when check (${{ steps.done_when.outputs.result }}):
+            ${{ steps.done_when.outputs.report }}
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --max-turns 200
+            --append-system-prompt-file .agent-base/.github/agents/build.md
+            --permission-mode acceptEdits
+            --allowedTools "Read,Edit,Glob,Grep,Bash(cargo build:*),Bash(cargo test:*),Bash(cargo fmt:*),Bash(cargo clippy:*),Bash(cargo check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(gh pr edit:*)"
+            --disallowedTools "Edit(./.github/**),Edit(./.agent-base/**)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["status","summary"],"properties":{"status":{"enum":["pr_opened","fixed","blocked"]},"pr_number":{"type":"integer"},"summary":{"type":"string"},"question":{"type":"string"},"disputed":{"type":"array","items":{"type":"string"}}}}'
+
+      - name: Report the round
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ steps.agent.outputs.structured_output }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .agent-base/.github/scripts/post_result.py fix
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .agent-base/.github/scripts/run_cost.py

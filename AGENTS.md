@@ -54,15 +54,31 @@ changes the table in the same pull request, or doesn't happen.
 
 ## How a change is made
 
-1. **An issue** describes the change in plain English, with the Feature form: Why, Done when, In the field.
-2. **The operator labels it.** `needs-design` asks for a design first, posted as a comment on the issue;
-   `ready` means build it.
-3. **An agent builds it** on a branch of its own and opens a pull request that says `Closes #<issue>`,
-   with the tests or simulations that prove each Done-when line. It runs as `.github/workflows/agent.yml`
-   on GitHub's hosted runners, a fresh VM a run; a label added by anyone but the operator starts nothing.
-4. **CI** (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on GitHub's runners.
-5. **The merge queue** tests the pull request on top of everything ahead of it and merges it. Nothing
-   pushes `main` directly; the repository's ruleset enforces it.
+Each step is a separate agent run on a fresh GitHub-hosted VM, shown only what its role needs. Their
+instructions are in `.github/agents/`, and are always read from `main`, never from the pull request
+being checked.
+
+| Step | Starts when | Who | Gate |
+|---|---|---|---|
+| 1. **Spec review** | The operator opens or edits an issue (Feature form: Why, Done when, In the field) | `spec-review` agent: the definition of ready, and whether a design is needed | Labels `spec-ok`, or `needs-decision` with what to fix |
+| 2. **Design**, when the spec review says so or the operator asks | The operator labels `needs-design` | `design` agent: types and who owns state, pure decisions and their rows, `sim` scenario, a TLA+ spec for a multi-actor workflow, the pull requests, the operator's decisions | The operator approves by labelling `ready` |
+| 3. **Build** | The operator labels `ready` (refused without `spec-ok`, or without a design when one is required) | `build` agent: the tests for each Done-when line first, then the code; opens a pull request | `ci` |
+| 4. **Review** | Every push to an agent's pull request | `review` agent, shown the issue, the body and the diff: the input that breaks a claim | Required check `review` |
+| 5. **Adversary** | Every push | `adversary` agent: tests that hunt for inputs breaking a Done-when line or a rule; never pushes | Required check `adversary` |
+| 6. **Done when** | Every push | A script: each Done-when line the pull request takes on names a test that exists | Required check `done-when` |
+| 7. **Fix rounds** | Review, adversary or done-when fails | `build` agent again, on the same branch | Two rounds at most; then the issue goes back to design |
+| 8. **Merge** | All checks green | The operator reads the summary and the review, and queues it | The merge queue tests it on the latest `main` |
+
+`.github/workflows/issue-agents.yml` runs steps 1-3, `pr-agents.yml` steps 4, 5 and 7, `done-when.yml`
+step 6, and `ci.yml` is CI. Only the operator starts an agent, and an agent sees an issue or pull request
+only through `.agent-context/`, which keeps the operator's words and this repository's workflows'
+comments and drops everyone else's. Only the operator's and the Claude app's pull requests from this
+repository are checked; any other fails review. Agents that read pull request code hold a read-only
+token; only build and fix can push. Each run's estimated cost is in its job summary.
+
+GitHub runs a pull request's workflows as the pull request has them, so the operator reads any change
+under `.github/` line by line before merging; agents can't edit there.
 
 An agent never merges, never labels its own issue `ready`, and asks the operator - in a comment on the
-issue - only what changes what gets built.
+issue - only what changes what gets built. Nothing pushes `main` directly; the repository's ruleset
+enforces it.

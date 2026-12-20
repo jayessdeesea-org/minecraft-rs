@@ -1,0 +1,257 @@
+# The agents that work an issue: spec review when it is opened or edited, design on `needs-design`,
+# build on `ready`. Each runs on a fresh GitHub-hosted VM.
+#
+# Who can steer them: only the operator starts a run (the sender check below, and the action's own
+# write-access check), and an agent reads the issue only through .agent-context/context.md, which
+# keeps the operator's text and this repository's workflows' comments and drops everyone else's.
+#
+# What they can touch: spec review and design hold a read-only token and return structured output; a
+# separate job, which runs no agent, posts it. Build holds the Claude app's token, because its pushes
+# and pull request must start the checks, and can't edit `.github/`.
+name: issue-agents
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions:
+  contents: read
+
+env:
+  OPERATOR: jayessdeesea
+  MODEL_DEEP: claude-opus-5-5
+  ISSUE: ${{ github.event.issue.number }}
+
+jobs:
+  spec-review:
+    if: >-
+      (github.event.action == 'opened' || github.event.action == 'edited')
+      && github.event.sender.login == 'jayessdeesea'
+      && github.event.issue.user.login == 'jayessdeesea'
+      && !contains(github.event.issue.labels.*.name, 'agent-working')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: spec-review-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/context.py issue "$ISSUE"
+
+      - name: Review the spec
+        id: agent
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: ${{ github.event.issue.number }}
+            Review this issue against the definition of ready.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --append-system-prompt-file .github/agents/spec-review.md
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","needs_design","comment"],"properties":{"verdict":{"enum":["ready","not_ready"]},"needs_design":{"type":"boolean"},"comment":{"type":"string"}}}'
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .github/scripts/run_cost.py
+
+  spec-review-post:
+    needs: spec-review
+    if: always() && (needs.spec-review.result == 'success' || needs.spec-review.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Post the verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.spec-review.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py spec-review
+
+  design:
+    if: >-
+      github.event.action == 'labeled'
+      && github.event.label.name == 'needs-design'
+      && github.event.sender.login == 'jayessdeesea'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: design-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/context.py issue "$ISSUE"
+
+      - name: Write the design
+        id: agent
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: ${{ github.event.issue.number }}
+            Design this change.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --append-system-prompt-file .github/agents/design.md
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["design","questions"],"properties":{"design":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}}}'
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .github/scripts/run_cost.py
+
+  design-post:
+    needs: design
+    if: always() && (needs.design.result == 'success' || needs.design.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Post the design
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.design.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py design
+
+  build:
+    if: >-
+      github.event.action == 'labeled'
+      && github.event.label.name == 'ready'
+      && github.event.sender.login == 'jayessdeesea'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: build-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    steps:
+      - name: Refuse an issue the operator didn't write
+        if: github.event.issue.user.login != 'jayessdeesea'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label ready
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body "Not built: an agent builds only issues the operator wrote, since an issue's text is what it follows. Open a new issue with the change in your own words."
+          exit 1
+
+      - name: Refuse an issue the spec review hasn't passed
+        if: ${{ !contains(github.event.issue.labels.*.name, 'spec-ok') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label ready
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body "Not built: the spec review hasn't passed this issue yet (no \`spec-ok\` label). Edit the issue to address its comments, and the review runs again."
+          exit 1
+
+      - name: Refuse an issue that needs a design it doesn't have yet
+        if: >-
+          contains(github.event.issue.labels.*.name, 'design-required')
+          && !contains(github.event.issue.labels.*.name, 'design-proposed')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label ready
+          gh issue comment "$ISSUE" -R "$GITHUB_REPOSITORY" --body "Not built: the spec review said this needs a design first. Label it \`needs-design\`, then \`ready\` once you approve the design."
+          exit 1
+
+      # No stored credentials: the action's own Claude app token pushes, so the branch's pushes
+      # and its pull request start the checks (pushes with the job's token start none).
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/context.py issue "$ISSUE"
+
+      - name: Mark the issue as taken
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue edit "$ISSUE" -R "$GITHUB_REPOSITORY" --remove-label ready --add-label agent-working
+
+      - name: Build it
+        id: agent
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: ${{ github.event.issue.number }}
+            Build this issue.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --max-turns 300
+            --append-system-prompt-file .github/agents/build.md
+            --permission-mode acceptEdits
+            --allowedTools "Read,Edit,Glob,Grep,Bash(cargo build:*),Bash(cargo test:*),Bash(cargo fmt:*),Bash(cargo clippy:*),Bash(cargo check:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git switch:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(gh pr create:*),Bash(gh pr edit:*)"
+            --disallowedTools "Edit(./.github/**)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["status","summary"],"properties":{"status":{"enum":["pr_opened","fixed","blocked"]},"pr_number":{"type":"integer"},"summary":{"type":"string"},"question":{"type":"string"},"disputed":{"type":"array","items":{"type":"string"}}}}'
+
+      - name: Report back on the issue
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ steps.agent.outputs.structured_output }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py build
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .github/scripts/run_cost.py
