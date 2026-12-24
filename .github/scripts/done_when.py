@@ -1,7 +1,7 @@
 """The `done-when` check: every Done-when line a pull request takes on is proven by a test that exists.
 
 A pull request names its issue as `Closes #N` (it takes on every Done-when line) or `Part of #N` (only
-the lines it lists). Its `## Done when` section has one line per number: `N. proven: `<test>``, the test
+the lines it lists), or says `No issue` (a small change that proves nothing). Its `## Done when` section has one line per number: `N. proven: `<test>``, the test
 as `cargo test -- --list` prints it. The check fails on a number with no proof, a proof naming a test
 that doesn't exist, or a number the issue doesn't have. That the tests pass is CI's check, not this one.
 
@@ -14,7 +14,9 @@ import re
 import subprocess
 import sys
 
+NO_ISSUE = re.compile(r"^\s*no issue\b", re.IGNORECASE | re.MULTILINE)
 LINK = re.compile(r"^\s*(closes|fixes|resolves|part of)\s+#(\d+)\b", re.IGNORECASE | re.MULTILINE)
+UNLINKED = "The pull request names no issue: start its body with `Closes #N`, `Part of #N` or `No issue`."
 NUMBERED = re.compile(r"^(\d+)[.)]\s+\S")
 PROOF = re.compile(r"^(\d+)[.)]\s+proven:\s*`([^`]+)`")
 
@@ -63,7 +65,7 @@ def judge(pr_body, issue_body, tests):
     """The problems that fail the check; empty when it passes."""
     link = linked_issue(pr_body)
     if link is None:
-        return ["The pull request names no issue: start its body with `Closes #N` or `Part of #N`."]
+        return [] if NO_ISSUE.search(pr_body) else [UNLINKED]
     _, closes = link
     wanted = done_when_numbers(issue_body)
     if not wanted:
@@ -102,7 +104,8 @@ def main():
     link = linked_issue(pr_body)
     issue_body = gh_json("issue", "view", str(link[0]), "--json", "body")["body"] or "" if link else ""
     problems = judge(pr_body, issue_body, listed_tests())
-    report = "\n".join(f"- {p}" for p in problems) or "Every Done-when line is proven by a test that exists."
+    report = "\n".join(f"- {p}" for p in problems) or (
+        "Every Done-when line is proven by a test that exists." if link else "No issue, so nothing to prove.")
     print(report)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as f:
@@ -123,7 +126,10 @@ def self_test():
          ["Done-when line 1 names `round`, which `cargo test -- --list` doesn't list."]),
         ("Part of #4\n\n## Done when\n3. proven: `tests::too_long`",
          ["Line 3 isn't in the issue's Done-when list."]),
-        ("No link here", ["The pull request names no issue: start its body with `Closes #N` or `Part of #N`."]),
+        ("No link here", [UNLINKED]),
+        ("Closes #\n\n## What changed", [UNLINKED]),
+        ("No issue: a typo", []),
+        ("No issue\n\nCloses #4", ["Done-when line 1 has no `proven:` test.", "Done-when line 2 has no `proven:` test."]),
         ("Closes #4\n\n## Done when\n1. not proven: later\n2. proven: `tests::too_long`",
          ["Done-when line 1 has no `proven:` test."]),
     ]

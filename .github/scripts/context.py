@@ -3,7 +3,7 @@
 The agents get no GitHub read access of their own: on a public repository anyone can comment, and a
 comment is text that could steer a model. So this step gathers the issue or pull request with the
 job's token and keeps only what the operator wrote and what this repository's workflows posted
-(github-actions[bot]: the spec review, the design, review and adversary findings).
+(github-actions[bot]: the spec review, the design, the review).
 
 Usage: context.py issue <n> | context.py pr <n>
 Env: GITHUB_REPOSITORY, GH_TOKEN, OPERATOR.

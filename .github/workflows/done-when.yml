@@ -28,8 +28,7 @@ jobs:
       TRUSTED: >-
         ${{ github.event_name == 'pull_request'
             && github.event.pull_request.head.repo.full_name == github.repository
-            && (github.event.pull_request.user.login == 'jayessdeesea'
-                || github.event.pull_request.user.login == 'claude[bot]') }}
+            && github.event.pull_request.user.login == 'jayessdeesea' }}
     steps:
       - name: In the merge queue, the pull request's proofs stand
         if: github.event_name == 'merge_group'
@@ -38,7 +37,7 @@ jobs:
       - name: Refuse a pull request from outside
         if: github.event_name == 'pull_request' && env.TRUSTED != 'true'
         run: |
-          echo "Only the operator's and the Claude app's pull requests from this repository are checked here."
+          echo "Only the operator's pull requests from this repository are checked here."
           exit 1
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
