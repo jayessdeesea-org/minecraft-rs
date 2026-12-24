@@ -1,0 +1,140 @@
+# The `review` check: an agent that didn't write the change, shown only the issue, the body and the
+# diff, looks for the input that breaks a claim.
+#
+# Who can steer it: only the operator's pull requests from this repository's own branches are
+# reviewed; any other fails, so it can't be merged unread. The agent reads the pull request only
+# through .agent-context/, which drops other people's comments.
+#
+# What it can touch: it reads files and git history, and holds the job's read-only token. It never
+# builds or runs project code, because the Claude token is on the machine; ci.yml does that, on a
+# machine with no secrets. Its instructions and scripts come from the base branch, and the report
+# job, which runs no agent, posts what it found. GitHub runs this file as the pull request has it,
+# so a change under `.github/` is the operator's to read line by line before merging.
+#
+# In the merge queue the review has already run on the pull request, and passes at once.
+name: review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+
+permissions:
+  contents: read
+
+# A new push makes the running review out of date, so it is cancelled rather than paid for.
+concurrency:
+  group: review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPERATOR: jayessdeesea
+  MODEL_DEEP: claude-opus-5-5
+  PR: ${{ github.event.pull_request.number }}
+  TRUSTED: >-
+    ${{ github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && github.event.pull_request.user.login == 'jayessdeesea' }}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - name: In the merge queue, the pull request's review stands
+        if: github.event_name == 'merge_group'
+        run: echo "Reviewed on the pull request."
+
+      - name: Refuse a pull request from outside
+        if: github.event_name == 'pull_request' && env.TRUSTED != 'true'
+        run: |
+          echo "Only the operator's pull requests from this repository are reviewed here."
+          exit 1
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Take the agent's instructions and scripts from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .agent-base
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .agent-base/.github/scripts/context.py pr "$PR"
+
+      - name: Review
+        id: agent
+        if: github.event_name == 'pull_request'
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR: ${{ github.event.pull_request.number }}
+            Review this pull request.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --append-system-prompt-file .agent-base/.github/agents/review.md
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings"],"properties":{"verdict":{"enum":["pass","fail"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["claim","location","input","expected","actual"],"properties":{"claim":{"type":"string"},"location":{"type":"string"},"input":{"type":"string"},"expected":{"type":"string"},"actual":{"type":"string"}}}}}}'
+
+      - name: The verdict decides the check
+        if: github.event_name == 'pull_request'
+        env:
+          VERDICT: ${{ fromJSON(steps.agent.outputs.structured_output || '{}').verdict }}
+        run: |
+          echo "Review verdict: ${VERDICT:-none}"
+          [ "$VERDICT" = "pass" ]
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .agent-base/.github/scripts/run_cost.py
+
+  report:
+    needs: review
+    if: >-
+      always()
+      && (needs.review.result == 'success' || needs.review.result == 'failure')
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login == 'jayessdeesea'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: .github
+          persist-credentials: false
+      # The review job already decided the check, so a failing verdict doesn't fail this one too.
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.review.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py review || true

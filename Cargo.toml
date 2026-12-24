@@ -8,15 +8,6 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/jayessdeesea-org/minecraft-rs"
 
-[workspace.dependencies]
-protocol = { path = "crates/protocol" }
-world = { path = "crates/world" }
-connection = { path = "crates/connection" }
-sim = { path = "crates/sim" }
-soldier = { path = "crates/soldier" }
-command = { path = "crates/command" }
-ai = { path = "crates/ai" }
-
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

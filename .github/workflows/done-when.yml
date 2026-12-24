@@ -1,0 +1,62 @@
+# The `done-when` check: every Done-when line a pull request takes on names a test that exists. A
+# script, no model. It runs again when the pull request's body is edited, since that is where the
+# proofs are listed. The checker comes from the base branch, never from the pull request.
+name: done-when
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: done-when-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  done-when:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      TRUSTED: >-
+        ${{ github.event_name == 'pull_request'
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && github.event.pull_request.user.login == 'jayessdeesea' }}
+    steps:
+      - name: In the merge queue, the pull request's proofs stand
+        if: github.event_name == 'merge_group'
+        run: echo "Checked on the pull request."
+
+      - name: Refuse a pull request from outside
+        if: github.event_name == 'pull_request' && env.TRUSTED != 'true'
+        run: |
+          echo "Only the operator's pull requests from this repository are checked here."
+          exit 1
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Take the checker from the base branch
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .agent-base
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Every Done-when line is proven
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .agent-base/.github/scripts/done_when.py

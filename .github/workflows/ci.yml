@@ -1,6 +1,8 @@
-# Runs on GitHub's hosted runners, never on the self-hosted one: a pull request can come from anyone,
-# and its code must not run on the operator's machine. The job is named `ci` so the ruleset and the
-# merge queue require one check, whatever steps it grows.
+# Builds and tests the whole workspace: on each pull request, again in the merge queue on top of the
+# latest main, and on main after the merge. This is where project code runs, so it holds no secrets,
+# and it uses GitHub's hosted runners: a pull request can come from anyone, and its code must not run
+# on the operator's machine. The job is named `ci` so the ruleset requires one check, whatever steps
+# it grows.
 name: ci
 
 on:
@@ -23,8 +25,11 @@ jobs:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - run: rustup show
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - run: python3 .github/scripts/done_when.py --self-test

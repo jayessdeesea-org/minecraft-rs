@@ -54,16 +54,25 @@ changes the table in the same pull request, or doesn't happen.
 
 ## How a change is made
 
-1. **An issue** describes the change in plain English, with the Feature form: Why, Done when, In the field.
-2. **The operator labels it.** `needs-design` asks for a design first, posted as a comment on the issue;
-   `ready` means build it.
-3. **An agent builds it** on a branch of its own and opens a pull request that says `Closes #<issue>`,
-   with the tests or simulations that prove each Done-when line. It runs as `.github/workflows/agent.yml`
-   on the operator's self-hosted runner (`ops/runner/install.sh`), the only workflow allowed there; a
-   label added by anyone but the operator starts nothing.
-4. **CI** (`.github/workflows/ci.yml`) runs fmt, clippy and the tests on GitHub's runners.
-5. **The merge queue** tests the pull request on top of everything ahead of it and merges it. Nothing
-   pushes `main` directly; the repository's ruleset enforces it.
+A loop: work on the code, check it in, see that it works together.
 
-An agent never merges, never labels its own issue `ready`, and asks the operator - in a comment on the
-issue - only what changes what gets built.
+| Step | What happens | Gate |
+|---|---|---|
+| 1. **Say what** | An issue (Feature form: Why, Done when, In the field) for a change of behaviour; a small change needs none. The `spec-review` agent pushes back on unclear words; label the issue `needs-design` for a `design` agent's proposal | The operator agrees with it |
+| 2. **Work** | On a branch: the test or `sim` scenario for each Done-when line first, then the code | `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass locally |
+| 3. **Check in** | Push and open a pull request, its body starting `Closes #N`, `Part of #N` or `No issue` | `ci` builds and tests the whole workspace; `review` is an agent that didn't write the change, looking for the input that breaks it; `done-when` is a script checking that each Done-when line names a test that exists |
+| 4. **Merge** | The operator reads the review and queues it | The merge queue runs `ci` again on top of the latest `main`, so changes are tested together before they land |
+| 5. **Broken or wrong** | A failure becomes a test or `sim` scenario, then back to step 2 | |
+
+Agents on GitHub only read and report: they hold a read-only token and never run project code,
+because the Claude token is on their machine. Project code runs in `ci` and `done-when`, which have no
+secrets. An agent sees an issue or pull request only through `.agent-context/`, which drops everyone's
+words but the operator's and this repository's workflows'. `review` and `done-when` fail any pull
+request that isn't the operator's from this repository. The agents' instructions are in
+`.github/agents/`, read from the base branch. Each run's estimated cost is in its job summary.
+
+GitHub runs a pull request's workflows as the pull request has them, so the operator reads any change
+under `.github/` line by line before merging.
+
+Claude never queues or merges a pull request unless the operator says so for that one. Nothing pushes
+`main` directly; the repository's ruleset enforces it.

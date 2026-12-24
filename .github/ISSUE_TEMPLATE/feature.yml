@@ -1,5 +1,5 @@
 name: Feature
-description: Describe a change in plain English. An agent builds it once the operator labels it `ready`.
+description: Describe a change in plain English. An agent reviews the words before work starts.
 labels: ["proposed"]
 body:
   - type: textarea

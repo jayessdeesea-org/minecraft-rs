@@ -1,0 +1,162 @@
+# The agents that read an issue: spec review when it is opened or edited, design on `needs-design`.
+# Each runs on a fresh GitHub-hosted VM.
+#
+# Who can steer them: only the operator starts a run (the sender check below, and the action's own
+# write-access check), and an agent reads the issue only through .agent-context/context.md, which
+# keeps the operator's text and this repository's workflows' comments and drops everyone else's.
+#
+# What they can touch: they can only read files, and hold the job's read-only token. They return
+# structured output, which a separate job that runs no agent posts. None runs project code, because
+# the Claude token is on the machine.
+name: issue-agents
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions:
+  contents: read
+
+env:
+  OPERATOR: jayessdeesea
+  MODEL_DEEP: claude-opus-5-5
+  ISSUE: ${{ github.event.issue.number }}
+
+jobs:
+  spec-review:
+    if: >-
+      (github.event.action == 'opened' || github.event.action == 'edited')
+      && github.event.sender.login == 'jayessdeesea'
+      && github.event.issue.user.login == 'jayessdeesea'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: spec-review-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/context.py issue "$ISSUE"
+
+      - name: Review the spec
+        id: agent
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: ${{ github.event.issue.number }}
+            Review this issue against the definition of ready.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --append-system-prompt-file .github/agents/spec-review.md
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","needs_design","comment"],"properties":{"verdict":{"enum":["ready","not_ready"]},"needs_design":{"type":"boolean"},"comment":{"type":"string"}}}'
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .github/scripts/run_cost.py
+
+  spec-review-post:
+    needs: spec-review
+    if: always() && (needs.spec-review.result == 'success' || needs.spec-review.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Post the verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.spec-review.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py spec-review
+
+  design:
+    if: >-
+      github.event.action == 'labeled'
+      && github.event.label.name == 'needs-design'
+      && github.event.sender.login == 'jayessdeesea'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: design-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      result: ${{ steps.agent.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Gather what the agent may read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/context.py issue "$ISSUE"
+
+      - name: Write the design
+        id: agent
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          include_comments_by_actor: jayessdeesea
+          prompt: |
+            REPO: ${{ github.repository }}
+            ISSUE: ${{ github.event.issue.number }}
+            Design this change.
+          claude_args: >-
+            --model ${{ env.MODEL_DEEP }}
+            --append-system-prompt-file .github/agents/design.md
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep"
+            --json-schema '{"type":"object","additionalProperties":false,"required":["design","questions"],"properties":{"design":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}}}'
+
+      - name: Record the run's cost
+        if: always() && steps.agent.outcome != 'skipped'
+        env:
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: python3 .github/scripts/run_cost.py
+
+  design-post:
+    needs: design
+    if: always() && (needs.design.result == 'success' || needs.design.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Post the design
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ needs.design.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/post_result.py design
